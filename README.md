@@ -42,7 +42,3 @@ python -m app.cli backtest --ticker SBER
 python -m app.cli predict --ticker SBER
 ```
 
-## Notes
-
-- Реальный `.env` файл с секретами не должен попадать в GitHub.
-- Для публикации репозитория достаточно кода и шаблонов `.env.example`.

@@ -1,0 +1,15 @@
+.env
+venv/
+.venv/
+.venv312/
+__pycache__/
+*.pyc
+.DS_Store
+__MACOSX/
+.idea/
+draft.py
+*.joblib
+*.json
+*.ppt
+*.pptx
+.pytest_cache/

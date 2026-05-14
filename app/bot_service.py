@@ -533,7 +533,7 @@ async def _send_backtest(update: Update, context: ContextTypes.DEFAULT_TYPE, tic
         f"ML-профиль: {PROFILE_LABELS.get(data.get('profile', profile_name), data.get('profile', profile_name))}\n"
         f"Период: {period_start} - {period_end}\n"
         f"Модель: {data['model_id']} ({data['label']})\n"
-        "Стратегия: покупка при BUY-сигнале модели, выход при SELL-сигнале, комиссия 0.1%.\n\n"
+        "Стратегия: покупка при BUY-сигнале модели, выход при SELL-сигнале или в конце периода, комиссия 0.1%.\n\n"
         f"Cumulative Return: {data['cumulative_return']:.2%}\n"
         f"Sharpe Ratio: {data['sharpe_ratio']:.3f}\n"
         f"Max Drawdown: {data['max_drawdown']:.2%}\n"

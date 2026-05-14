@@ -60,6 +60,14 @@ def run_backtest(
             }
         )
 
+    if position > 0 and not df.empty and equity_curve:
+        last_close = float(df.iloc[-1]["close"])
+        capital += position * last_close * (1 - commission)
+        if last_close > entry_price:
+            wins += 1
+        trades += 1
+        equity_curve[-1]["equity"] = capital
+
     equity = pd.DataFrame(equity_curve)
     returns = equity["equity"].pct_change().fillna(0)
     cumulative_return = equity["equity"].iloc[-1] / initial_capital - 1 if not equity.empty else 0.0

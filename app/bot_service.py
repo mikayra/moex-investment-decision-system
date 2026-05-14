@@ -12,7 +12,7 @@ import pandas as pd
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from app.config import get_settings
 from app.ml.profiles import available_model_profiles, get_model_profile
@@ -92,6 +92,7 @@ def _main_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("Бэктест", callback_data="action:backtest"),
             ],
             [InlineKeyboardButton("Статус моделей", callback_data="action:status")],
+            [InlineKeyboardButton("Очистить чат", callback_data="action:clear")],
         ]
     )
 
@@ -135,6 +136,27 @@ def _selected_mode(context: ContextTypes.DEFAULT_TYPE) -> str:
 
 def _selected_profile(context: ContextTypes.DEFAULT_TYPE) -> str:
     return str(context.user_data.get("profile") or "balanced")
+
+
+def _selection_summary(context: ContextTypes.DEFAULT_TYPE) -> str:
+    ticker = _selected_ticker(context)
+    profile_name = _selected_profile(context)
+    mode = _selected_mode(context)
+    return (
+        "Текущие настройки:\n"
+        f"Акция: {ticker}\n"
+        f"ML-профиль: {PROFILE_LABELS.get(profile_name, profile_name)}\n"
+        f"Режим риска: {MODE_LABELS.get(mode, mode)}"
+    )
+
+
+def _remember_message(context: ContextTypes.DEFAULT_TYPE, message: Message | None) -> None:
+    if message is None:
+        return
+    ids = context.user_data.setdefault("bot_message_ids", [])
+    if message.message_id not in ids:
+        ids.append(message.message_id)
+    context.user_data["bot_message_ids"] = ids[-30:]
 
 
 def _signal_by_mode(probability: float, mode: str, fallback_signal: str) -> str:
@@ -205,19 +227,32 @@ async def _api_get(path: str, params: dict[str, Any] | None = None, timeout: int
     raise httpx.HTTPError("API request failed without explicit error")
 
 
-async def _reply_or_edit(update: Update, text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
+async def _reply_or_edit(
+    update: Update,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    context: ContextTypes.DEFAULT_TYPE | None = None,
+) -> None:
     if update.callback_query:
         message = update.callback_query.message
         if message and message.photo:
-            await message.reply_text(text, reply_markup=reply_markup)
+            sent = await message.reply_text(text, reply_markup=reply_markup)
+            if context is not None:
+                _remember_message(context, sent)
             return
         try:
             await update.callback_query.edit_message_text(text, reply_markup=reply_markup)
+            if context is not None:
+                _remember_message(context, message)
         except BadRequest:
             if message:
-                await message.reply_text(text, reply_markup=reply_markup)
+                sent = await message.reply_text(text, reply_markup=reply_markup)
+                if context is not None:
+                    _remember_message(context, sent)
     elif update.message:
-        await update.message.reply_text(text, reply_markup=reply_markup)
+        sent = await update.message.reply_text(text, reply_markup=reply_markup)
+        if context is not None:
+            _remember_message(context, sent)
 
 
 async def _show_progress(
@@ -234,13 +269,18 @@ async def _show_progress(
         if message and not message.photo:
             try:
                 await update.callback_query.edit_message_text(text)
+                _remember_message(context, message)
                 return message
             except BadRequest:
                 pass
         if message:
-            return await message.reply_text(text)
+            progress = await message.reply_text(text)
+            _remember_message(context, progress)
+            return progress
     if update.message:
-        return await update.message.reply_text(text)
+        progress = await update.message.reply_text(text)
+        _remember_message(context, progress)
+        return progress
     return None
 
 
@@ -290,7 +330,8 @@ async def _show_home(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     profile_name = _selected_profile(context)
     profile = get_model_profile(profile_name)
     text = (
-        "MOEX IIS — интеллектуальный помощник по акциям Московской биржи.\n\n"
+        "MOEX IIS — интеллектуальный помощник по акциям Московской биржи.\n"
+        "Для начала работы выберите действие кнопками ниже.\n\n"
         "Бот берёт рыночные свечи MOEX, использует обученный ансамбль "
         "CatBoost + LightGBM + MLP через StackingClassifier и показывает:\n"
         "- прогноз BUY / SELL / HOLD;\n"
@@ -298,18 +339,50 @@ async def _show_home(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         "- график цены и объёма;\n"
         "- метрики исторического бэктеста стратегии;\n"
         "- статус активных моделей.\n\n"
-        f"Выбрана акция: {ticker}\n"
-        f"ML-профиль: {PROFILE_LABELS.get(profile_name, profile_name)}\n"
-        f"Режим риска: {MODE_LABELS.get(mode, mode)}\n"
+        f"{_selection_summary(context)}\n"
         f"Горизонт прогноза: ближайшие {_forecast_horizon_text(profile_name)}.\n"
         f"ML-цель модели: {_forecast_target_text(profile_name)}.\n"
         f"Пояснение профиля: {profile.description}\n\n"
         "Выберите действие кнопками ниже."
     )
-    await _reply_or_edit(update, text, reply_markup=_main_keyboard())
+    await _reply_or_edit(update, text, reply_markup=_main_keyboard(), context=context)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _show_home(update, context)
+
+
+async def clear_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    if chat is None:
+        return
+
+    message_ids = list(context.user_data.get("bot_message_ids", []))
+    anchor_message_id = None
+    if update.callback_query and update.callback_query.message:
+        anchor_message_id = update.callback_query.message.message_id
+    elif update.message:
+        anchor_message_id = update.message.message_id
+    if anchor_message_id is not None:
+        message_ids.extend(range(max(1, anchor_message_id - 60), anchor_message_id + 1))
+
+    for message_id in sorted(set(message_ids), reverse=True):
+        try:
+            await context.bot.delete_message(chat_id=chat.id, message_id=message_id)
+        except BadRequest:
+            continue
+
+    context.user_data["bot_message_ids"] = []
+    text = (
+        "Чат очищен.\n\n"
+        f"{_selection_summary(context)}\n\n"
+        "Для начала работы выберите действие кнопками ниже."
+    )
+    sent = await context.bot.send_message(chat_id=chat.id, text=text, reply_markup=_main_keyboard())
+    _remember_message(context, sent)
+
+
+async def fallback_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _show_home(update, context)
 
 
@@ -375,10 +448,10 @@ async def _send_prediction(update: Update, context: ContextTypes.DEFAULT_TYPE, t
 
 async def price(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ticker = context.args[0].upper() if context.args else _selected_ticker(context)
-    await _send_price(update, ticker)
+    await _send_price(update, context, ticker)
 
 
-async def _send_price(update: Update, ticker: str) -> None:
+async def _send_price(update: Update, context: ContextTypes.DEFAULT_TYPE, ticker: str) -> None:
     try:
         data = await _api_get(f"/market/{ticker}")
     except httpx.HTTPStatusError as exc:
@@ -400,7 +473,7 @@ async def _send_price(update: Update, ticker: str) -> None:
         f"Объём свечи: {data['volume']:,.0f}\n\n"
         "Это не цена за день целиком, а последняя часовая свеча, доступная в MOEX и в базе данных."
     )
-    await _reply_or_edit(update, text, _main_keyboard())
+    await _reply_or_edit(update, text, _main_keyboard(), context=context)
 
 
 async def chart(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -432,18 +505,42 @@ async def _send_chart(update: Update, context: ContextTypes.DEFAULT_TYPE, ticker
 
     frame = pd.DataFrame(data["candles"]).tail(90).reset_index(drop=True)
     frame["time"] = pd.to_datetime(frame["time"], utc=True).dt.tz_convert(MARKET_TZ)
+    frame["date_label"] = frame["time"].dt.date
     frame["volume_m"] = frame["volume"] / 1_000_000
     frame["x"] = range(len(frame))
+    period_start = frame.iloc[0]["time"]
+    period_end = frame.iloc[-1]["time"]
 
     plt.style.use("seaborn-v0_8-whitegrid")
     fig, axes = plt.subplots(2, 1, figsize=(12, 7), sharex=True, gridspec_kw={"height_ratios": [3.2, 1]})
     fig.patch.set_facecolor("#f7f7f4")
     for axis in axes:
         axis.set_facecolor("#fbfbf8")
-        axis.grid(True, color="#d8d8d0", linewidth=0.7, alpha=0.8)
+        axis.grid(True, axis="y", color="#d8d8d0", linewidth=0.7, alpha=0.8)
 
-    axes[0].plot(frame["x"], frame["close"], color="#1f4e79", linewidth=2.2, label="Цена закрытия")
-    axes[0].fill_between(frame["x"], frame["close"], frame["close"].min(), color="#1f4e79", alpha=0.08)
+    day_groups = list(frame.groupby("date_label", sort=False))
+    band_colors = ("#fbfbf8", "#eef4f2")
+    for index, (_, day_frame) in enumerate(day_groups):
+        start_x = int(day_frame["x"].iloc[0]) - 0.5
+        end_x = int(day_frame["x"].iloc[-1]) + 0.5
+        for axis in axes:
+            axis.axvspan(start_x, end_x, color=band_colors[index % 2], alpha=0.7, zorder=0)
+            axis.axvline(start_x, color="#c5cecc", linewidth=0.8, alpha=0.9, zorder=1)
+    if day_groups:
+        last_day = day_groups[-1][1]
+        for axis in axes:
+            axis.axvline(int(last_day["x"].iloc[-1]) + 0.5, color="#c5cecc", linewidth=0.8, alpha=0.9, zorder=1)
+
+    for index, (_, day_frame) in enumerate(day_groups):
+        axes[0].plot(
+            day_frame["x"],
+            day_frame["close"],
+            color="#1f4e79",
+            linewidth=2.2,
+            label="Цена закрытия" if index == 0 else None,
+            zorder=3,
+        )
+        axes[0].fill_between(day_frame["x"], day_frame["close"], frame["close"].min(), color="#1f4e79", alpha=0.08, zorder=2)
     last_row = frame.iloc[-1]
     axes[0].scatter([last_row["x"]], [last_row["close"]], color="#b23b3b", s=36, zorder=4)
     axes[0].annotate(
@@ -452,23 +549,31 @@ async def _send_chart(update: Update, context: ContextTypes.DEFAULT_TYPE, ticker
         xytext=(-70, 14),
         textcoords="offset points",
         color="#333333",
-        fontsize=9,
+        fontsize=10,
+        fontweight="bold",
+        bbox={"boxstyle": "round,pad=0.25", "fc": "#fbfbf8", "ec": "#c5cecc", "alpha": 0.95},
         arrowprops={"arrowstyle": "->", "color": "#777777", "lw": 0.8},
     )
-    axes[0].set_title(f"{ticker}: цена закрытия и объём", fontsize=15, pad=12, weight="bold")
+    axes[0].set_title(
+        f"{ticker}: цена закрытия и объём за {period_start:%d.%m.%Y} - {period_end:%d.%m.%Y}",
+        fontsize=15,
+        pad=12,
+        weight="bold",
+    )
     axes[0].set_ylabel("Цена, RUB")
     axes[0].legend(loc="upper left")
 
-    axes[1].bar(frame["x"], frame["volume_m"], width=0.8, color="#6b8fb3", alpha=0.85)
+    axes[1].bar(frame["x"], frame["volume_m"], width=0.8, color="#6b8fb3", alpha=0.85, zorder=3)
     axes[1].set_ylabel("Объём, млн")
-    axes[1].set_xlabel("Время свечи, МСК. Одна точка = 1 час")
-    tick_step = max(1, len(frame) // 7)
-    tick_positions = list(range(0, len(frame), tick_step))
-    if tick_positions[-1] != len(frame) - 1:
-        tick_positions.append(len(frame) - 1)
-    tick_labels = [frame.loc[pos, "time"].strftime("%d.%m\n%H:%M") for pos in tick_positions]
+    axes[1].set_xlabel("Дата торгового дня, МСК. Разрыв линии означает отсутствие свечей между днями")
+    tick_positions = [
+        int(round((int(day_frame["x"].iloc[0]) + int(day_frame["x"].iloc[-1])) / 2))
+        for _, day_frame in day_groups
+    ]
+    tick_labels = [day_frame["time"].iloc[0].strftime("%d.%m") for _, day_frame in day_groups]
     axes[1].set_xticks(tick_positions)
     axes[1].set_xticklabels(tick_labels)
+    axes[1].set_xlim(-0.5, len(frame) - 0.5)
     fig.tight_layout()
 
     image = BytesIO()
@@ -477,17 +582,19 @@ async def _send_chart(update: Update, context: ContextTypes.DEFAULT_TYPE, ticker
     image.seek(0)
     image.name = f"{ticker}_chart.png"
 
-    period_start = frame.iloc[0]["time"]
-    period_end = frame.iloc[-1]["time"]
     caption = (
         f"{ticker}: последние {len(frame)} часовых свечей. Ось X — время каждой свечи в МСК.\n"
-        f"Период графика: {period_start:%d.%m.%Y %H:%M} - {period_end:%d.%m.%Y %H:%M} МСК"
+        f"Период графика: {period_start:%d.%m.%Y %H:%M} - {period_end:%d.%m.%Y %H:%M} МСК.\n"
+        "Каждый цветной блок соответствует одной календарной дате в данных MOEX. "
+        "Внутри блока показаны только доступные часовые свечи; разрыв линии означает отсутствие свечей между днями."
     )
     await _finish_progress(progress, update, "График готов, отправляю изображение ниже.", _main_keyboard())
     if update.callback_query:
-        await update.callback_query.message.reply_photo(photo=image, caption=caption, reply_markup=_main_keyboard())
+        sent = await update.callback_query.message.reply_photo(photo=image, caption=caption, reply_markup=_main_keyboard())
+        _remember_message(context, sent)
     elif update.message:
-        await update.message.reply_photo(photo=image, caption=caption, reply_markup=_main_keyboard())
+        sent = await update.message.reply_photo(photo=image, caption=caption, reply_markup=_main_keyboard())
+        _remember_message(context, sent)
 
 
 async def backtest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -560,11 +667,12 @@ async def _set_mode(update: Update, context: ContextTypes.DEFAULT_TYPE, selected
     context.user_data["mode"] = selected
     buy_threshold, sell_threshold = STRATEGY_THRESHOLDS[selected]
     text = (
+        f"{_selection_summary(context)}\n\n"
         f"Режим риска переключён: {MODE_LABELS[selected]}.\n\n"
         f"BUY от {buy_threshold:.0%}, SELL до {sell_threshold:.0%}.\n"
         "Режим влияет на пользовательскую интерпретацию прогноза в боте, сама ML-модель остаётся той же."
     )
-    await _reply_or_edit(update, text, _main_keyboard())
+    await _reply_or_edit(update, text, _main_keyboard(), context=context)
 
 
 async def _set_profile(update: Update, context: ContextTypes.DEFAULT_TYPE, selected: str) -> None:
@@ -574,12 +682,13 @@ async def _set_profile(update: Update, context: ContextTypes.DEFAULT_TYPE, selec
     profile_settings = get_model_profile(selected)
     context.user_data["profile"] = selected
     text = (
+        f"{_selection_summary(context)}\n\n"
         f"ML-профиль переключён: {PROFILE_LABELS[selected]}.\n\n"
         f"Горизонт: {_forecast_horizon_text(selected)}.\n"
         f"Цель: {_forecast_target_text(selected)}.\n"
         f"Смысл профиля: {profile_settings.description}"
     )
-    await _reply_or_edit(update, text, _main_keyboard())
+    await _reply_or_edit(update, text, _main_keyboard(), context=context)
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -633,7 +742,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _reply_or_edit(update, "Выберите режим риска:", _mode_keyboard())
     elif from_photo_message and kind == "ticker":
         context.user_data["ticker"] = value
-        await _reply_or_edit(update, f"Акция выбрана: {value}", _main_keyboard())
+        await _reply_or_edit(update, f"{_selection_summary(context)}\n\nАкция выбрана: {value}", _main_keyboard())
     elif kind == "menu" and value == "ticker":
         await query.edit_message_text("Выберите акцию из доступных инструментов:", reply_markup=_ticker_keyboard())
     elif kind == "menu" and value == "profile":
@@ -642,7 +751,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.edit_message_text("Выберите режим риска:", reply_markup=_mode_keyboard())
     elif kind == "ticker":
         context.user_data["ticker"] = value
-        await query.edit_message_text(f"Акция выбрана: {value}", reply_markup=_main_keyboard())
+        await query.edit_message_text(f"{_selection_summary(context)}\n\nАкция выбрана: {value}", reply_markup=_main_keyboard())
     elif kind == "profile":
         await _set_profile(update, context, value)
     elif kind == "mode":
@@ -650,13 +759,15 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif kind == "action" and value == "predict":
         await _send_prediction(update, context, _selected_ticker(context))
     elif kind == "action" and value == "price":
-        await _send_price(update, _selected_ticker(context))
+        await _send_price(update, context, _selected_ticker(context))
     elif kind == "action" and value == "chart":
         await _send_chart(update, context, _selected_ticker(context))
     elif kind == "action" and value == "backtest":
         await _send_backtest(update, context, _selected_ticker(context))
     elif kind == "action" and value == "status":
         await status(update, context)
+    elif kind == "action" and value == "clear":
+        await clear_chat(update, context)
 
 
 def build_application() -> Application:
@@ -665,6 +776,7 @@ def build_application() -> Application:
     builder = Application.builder().token(settings.telegram_bot_token)
     application = builder.build()
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("clear", clear_chat))
     application.add_handler(CommandHandler("predict", predict))
     application.add_handler(CommandHandler("price", price))
     application.add_handler(CommandHandler("chart", chart))
@@ -673,6 +785,7 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("profile", profile))
     application.add_handler(CommandHandler("status", status))
     application.add_handler(CallbackQueryHandler(on_button))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, fallback_menu))
     application.add_error_handler(_handle_bot_error)
     return application
 

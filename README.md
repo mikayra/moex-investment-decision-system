@@ -2,6 +2,8 @@
 
 Интеллектуальная информационная система для поддержки инвестиционных решений по данным Московской биржи.
 
+Telegram-бот пользовательского интерфейса: `@mnogodengifarmbot`.
+
 ## Structure
 
 - `app/` — основной код приложения
@@ -21,8 +23,24 @@
 
 ## Run with Docker
 
+Create `.env` from the template and fill in local credentials:
+
 ```powershell
-docker compose up --build
+Copy-Item .env.example .env
+```
+
+Required values include PostgreSQL and MinIO credentials. To run the Telegram bot, also set `TELEGRAM_BOT_TOKEN` in `.env`.
+
+Run infrastructure and API:
+
+```powershell
+docker compose up --build -d
+```
+
+Run optional Telegram bot and Prefect services:
+
+```powershell
+docker compose --profile bot --profile flows up --build -d
 ```
 
 API check:
@@ -31,6 +49,15 @@ API check:
 curl.exe http://localhost:8000/health
 curl.exe http://localhost:8000/status
 curl.exe http://localhost:8000/predict/SBER
+```
+
+Prefect UI is available at `http://localhost:4200`, MinIO Console at `http://localhost:9001`.
+
+Manual flow runs:
+
+```powershell
+docker exec prefect-runner python -m app.flow_runner update
+docker exec prefect-runner python -m app.flow_runner retrain
 ```
 
 ## CLI examples
